@@ -1,0 +1,180 @@
+Código
+Para descargar directamente desde la url donde está la info 
+
+# creamos una carpeta para guardar la información
+mkdir -p ~/ideam_project/data
+cd ~/ideam_project/data
+
+#descargamos el archivo directamente desde la base de datos de Colombia
+wget -O estaciones_ideam.csv https://www.datos.gov.co/api/views/hp9r-jxuu/rows.csv?accessType=DOWNLOAD
+
+
+Realizamos operaciones de limpieza, transformación y  análisis exploratorio como Eliminar valores nulos, contar y identificar el total 
+------------------------------------------------*
+Creamos un archivo: batch_estaciones_ideam.py y ponemos el código 
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, count
+
+# creamos session de spark
+spark = SparkSession.builder.appName("BatchEstacionesIDEAM").getOrCreate()
+spark.sparkContext.setLogLevel("WARN")
+
+# cargamos datos desde el archivo descargado
+df = spark.read.option("header", True).option("inferSchema", True).csv("data/estaciones_ideam.csv")
+
+# mostramos columnas detectadas (para verificación)
+print("\n=== Columnas detectadas en el dataset ===")
+print(df.columns)
+
+# Limpieza: eliminar registros con valores nulos en campos clave
+df_clean = df.filter(
+    col("departamento").isNotNull() &
+    col("estado").isNotNull() &
+    col("categoria").isNotNull()
+)
+
+# Análisis exploratorio:
+# Número de estaciones por departamento, categoría, tecnología y estado
+stats = df_clean.groupBy(
+    "departamento", "categoria", "tecnologia", "estado"
+).agg(
+    count("*").alias("total_estaciones")
+).orderBy("departamento")
+
+print("\n=== Resumen de estaciones por Departamento, Categoría, Tecnología y Estado ===")
+stats.show(truncate=False)
+
+# Guardar los resultados procesados
+stats.coalesce(1).write.mode("overwrite").csv("output/resumen_estaciones", header=True)
+df_clean.write.mode("overwrite").parquet("output/estaciones_limpio")
+
+print("\ Procesamiento batch finalizado. Resultados guardados en carpeta 'output/'.")
+
+spark.stop()
+-------------------------------------------------*
+una vez hecho esto ejecutamos en ubuntu
+
+cd ~/ideam_project
+spark-submit batch_estaciones_ideam.py
+
+una vez se ha hecho esto, iniciamos kafka y zookeper 
+
+cd /opt/Kafka
+bin/zookeeper-server-start.sh config/zookeeper.properties &
+bin/kafka-server-start.sh config/server.properties &
+
+aparte creamos un topic para que reciba las informaciones, en este caso le llamaremos estaciones_Stream
+-----------------------------------------------------------------------------------*
+bin/kafka-topics.sh --create --topic estaciones_ideam \
+--bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
+
+-------------------------------------------------------------------------------------*
+luego de esto, temenos que crear un script que simule los eventos de las estaciones
+
+creamos un archivo kafka_estaciones_producer.py 
+
+y usamos el código
+
+
+------------------------------------------------*
+import csv
+import json
+import random
+import time
+from kafka import KafkaProducer
+
+# Configuración del productor
+producer = KafkaProducer(
+    bootstrap_servers='localhost:9092',
+    value_serializer=lambda v: json.dumps(v).encode('utf-8')
+)
+
+# cargamos datos base
+with open('data/estaciones_ideam.csv', 'r', encoding='utf-8') as f:
+    reader = csv.DictReader(f)
+    estaciones = [row for row in reader]
+
+print(f"Se cargarán {len(estaciones)} registros simulados...")
+
+# enviamos registros aleatoriamente
+while True:
+    est = random.choice(estaciones)
+    mensaje = {
+        "codigo": est["codigo"],
+        "departamento": est["departamento"],
+        "categoria": est["categoria"],
+        "estado": random.choice(["Activa", "Inactiva"]),  # cambia estado para simular
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
+    }
+    producer.send('estaciones_ideam', mensaje)
+    print("Enviado:", mensaje)
+    time.sleep(2)  # cada 2 segundos
+
+----------------------------------*
+Ahora procedemos a crear el consumidor de spark streaming, creamos un archiv:
+nano spark_estaciones_streaming.py
+
+y ponemos
+
+
+-------------------------------------* 
+
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import from_json, col, count
+from pyspark.sql.types import StructType, StringType, TimestampType
+
+# creamos  sesión Spark con Kafka habilitado
+spark = SparkSession.builder \
+    .appName("StreamingEstacionesIDEAM") \
+    .config("spark.jars.packages", "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6") \
+    .getOrCreate()
+
+spark.sparkContext.setLogLevel("WARN")
+
+# definimos  el esquema del mensaje
+schema = StructType() \
+    .add("codigo", StringType()) \
+    .add("departamento", StringType()) \
+    .add("categoria", StringType()) \
+    .add("estado", StringType()) \
+    .add("timestamp", StringType())
+
+# leemos desde Kafka
+df_kafka = spark.readStream \
+    .format("kafka") \
+    .option("kafka.bootstrap.servers", "localhost:9092") \
+    .option("subscribe", "estaciones_ideam") \
+    .option("startingOffsets", "latest") \
+    .load()
+
+# convertimos el campo value (JSON) a columnas
+df_parsed = df_kafka.selectExpr("CAST(value AS STRING)") \
+    .select(from_json(col("value"), schema).alias("data")) \
+    .select("data.*")
+
+# procesamos en tiempo real: contar estaciones activas e inactivas
+count_df = df_parsed.groupBy("departamento", "estado").agg(count("*").alias("total"))
+
+# mostramos resultados en consola en tiempo real
+query = count_df.writeStream \
+    .outputMode("complete") \
+    .format("console") \
+    .option("truncate", "false") \
+    .start()
+
+query.awaitTermination()
+
+
+----------------------------------------------*
+
+Una vez hecho esto iniciamos productor: 
+
+cd ~/ideam_project
+python3 data_generator.py
+
+Iniciamos consumidor
+
+cd ~/ideam_project
+spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.6 spark_estaciones_streaming.py
+
+hecho esto Podemos agregar codigo para guardar la información en un csv local, o generar visualizaciones, también contamos con http://192.168.2.16:4040/jobs/ para monitorear
